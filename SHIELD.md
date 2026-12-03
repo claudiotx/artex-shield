@@ -2,7 +2,7 @@
 
 Defensive layer that detects, slows and deceives autonomous LLM-driven pentest agents (ARTEX and similar), and gives the defender evidence to fix what the agent would have found.
 
-> Status: design draft, based on a read of the ARTEX source (`RuoJi6/ARTEX`, `agent/promptcatalog.go`, `skills/api-recon`, `HTTP_USER_AGENT.md`). Nothing here is implemented yet. Claims about ARTEX are from reading code and prompts, not from running it.
+> Status: design draft, based on a read of the ARTEX source (`RuoJi6/ARTEX`, commit `3715e43`, 2026-12-01) and fact-checked against that source on 2026-12-03 (see sections 13 and 14). Nothing here is implemented or measured. Claims about ARTEX are from reading code and prompts, not from running it.
 
 ---
 
@@ -10,12 +10,12 @@ Defensive layer that detects, slows and deceives autonomous LLM-driven pentest a
 
 | ARTEX trait (from source) | Consequence for the defender |
 |---|---|
-| Random pick from 20 modern browser UAs; tool names (`norma/0.4`, `artex-*`) removed on purpose | UA / header fingerprinting is useless |
+| Random pick from 20 modern browser UAs, drawn per request; tool names (`norma/0.4`, `artex-*`) removed on purpose (`internal/httpidentity/useragent.go:17,43-61`, `HTTP_USER_AGENT.md:44`) | UA alone is weak, but UA churn from one IP and a UA that does not match the TLS stack underneath are strong signals (ARTEX documents the TLS mismatch itself, `HTTP_USER_AGENT.md:52`) |
 | Real tools: bash, nmap, playwright, curl, proxy replay | Traffic looks like a mix of scanner and browser |
 | No fixed vuln list; LLM chooses payloads, retries with new encodings/methods/params | No stable payload signature |
 | Parallel "routes" plus serial chains (injection -> creds -> lateral -> privesc) | Attacks are spread over time and endpoints |
-| Reads target-supplied text (error pages, JS, responses) as context | Prompt injection against the agent is possible (ARTEX's README admits the risk) |
-| Only built-in guards are rm -rf / mkfs / dd rules and `.gov`/`.edu` warnings | No real scope enforcement to rely on |
+| Feeds target-supplied text (error pages, JS, responses) to the LLM | Prompt injection against the agent is possible in principle. The ARTEX README warning (`README.md:442`) is about outside agents that call ARTEX's MCP server, not about the worker; ARTEX hardens its retester and approval judge against injection (`agent/retester.go:6`, `intercept/prompt.go:13,75`) but the worker prompt has no such line |
+| Built-in deny rules (fork bomb, shutdown, firewall flush, DROP/TRUNCATE, Redis FLUSHALL, HTTP DELETE and `/delete`, `/clear`, `/purge`-style paths; `.gov`/`.edu` are blocked) plus asset allow/deny lists enforced in code when the agent registers assets or plans work (`db/db.go:304,367-517`, `agent/tools_insert.go:244`, `agent/tools.go:1078`). Raw Bash traffic bypasses the asset gates. The LLM approval judge is **off by default** (`intercept/intercept.go:350`) | Scope enforcement is partial. Do not rely on it, but also do not expect destructive requests: honey endpoints must not use `/delete`-style names, and ARTEX will not send `DELETE` |
 
 **Design consequence:** detect behavior and intent over a session, not strings. Add deception and agent-targeted countermeasures on top.
 
@@ -25,7 +25,7 @@ Defensive layer that detects, slows and deceives autonomous LLM-driven pentest a
 
 ### 2.1 What we defend against
 LLM-agent attackers that:
-1. Recon: crawl the site, mine SPA JS bundles for endpoints, stub the login client-side, enumerate API paths/params (the `api-recon` skill does exactly this).
+1. Recon: crawl the site, mine SPA JS bundles for endpoints, stub the login client-side, enumerate API paths/params (the `api-recon` skill does this: `skills/api-recon/scripts/harvest_static.py:12,189-216` downloads every lazy-loaded chunk; `skills/api-recon/SKILL.md:21-28` stubs login while real API calls still go to the server). It does **not** request `/swagger*`, `/openapi*` or `/graphql` paths; it only reads OpenAPI or GraphQL leftovers inside bundles (`SKILL.md:187,209,213`).
 2. Probe: injection (SQLi, command), authz (IDOR, privilege boundaries, auth bypass), JWT (`alg:none`, hardcoded secrets), file upload, deserialization, LFI, GraphQL/Swagger exposure, error-handling leaks, cache poisoning, race conditions, type confusion, mass assignment.
 3. Chain: use real output of one step as input to the next.
 4. Harvest: credentials and sensitive data into its own "intelligence" store.
@@ -82,7 +82,7 @@ Score per session (IP + TLS fingerprint + cookie + token, whichever are availabl
 | Requests to endpoints that exist only in JS bundles and are never linked from the UI | `api-recon` harvests them from bundles |
 | API calls with no preceding page/asset load for the same flow | Headless harvest or replay, not a real session |
 | Sweep of many distinct API paths in a short window, mostly 401/403/404 | Endpoint enumeration |
-| Fetches of every JS chunk, source maps, `/swagger*`, `/openapi*`, `/graphql` introspection | Static harvest phase |
+| Fetches of every lazy-loaded JS chunk in one session, including chunks the page never loads for that route | `api-recon` static harvest (`harvest_static.py`). Do not expect requests to `/swagger*`, `/openapi*` or `/graphql` introspection from this skill; keep those rows for other tools |
 | Requests that only make sense if the login was stubbed (post-login routes with no login call) | Client-side auth bypass in a headless browser |
 
 ### 4.2 Attack-probe signals
@@ -101,7 +101,7 @@ Score per session (IP + TLS fingerprint + cookie + token, whichever are availabl
 | Retry pattern: failure, then a modified payload within 1-3 s | LLM "try another encoding" loop |
 | Route exhaustion: one route/parameter tried across encodings, methods, params and path variants before the session moves on | ARTEX prompt: "one failed payload is not a dead end; vary encoding, method, parameter, path, then judge" |
 | Several unrelated vuln classes (e.g. upload and auth bypass) probed in parallel over a short window, after a recon phase | ARTEX prompt: map surfaces first, then run 2-3 mechanically different routes in parallel |
-| Success then independent re-trigger: after a request that succeeded (200 on a probe, object returned cross-tenant), the same object or flaw is hit again via a different path, method or shape | ARTEX prompt: adversarial self-check, "re-trigger with a different path or independent command" |
+| Success then independent re-trigger: after a request that succeeded (200 on a probe, object returned cross-tenant), the same object or flaw is hit again via a different path, method or shape | Only the solo "pentest" agent prompt says to self-check with an independent re-trigger (`agent/promptcatalog.go:54`), not the worker or planner. Re-tests also run in a separate retester session (`agent/retester.go:4`) that cookie-keyed session scoring will not link to the original |
 | Blocked request followed by a materially different variant, not an identical repeat | ARTEX prompt: blocked routes are only reopened with a new mechanism |
 
 ### 4.3 Behavioral / timing signals
@@ -109,7 +109,7 @@ Score per session (IP + TLS fingerprint + cookie + token, whichever are availabl
 - No cache reuse, no asset loading, no cookie persistence beyond what the task needs.
 - TLS/HTTP2 fingerprint (JA3/JA4, H2 settings) that does not match the claimed browser UA. ARTEX randomizes the UA string, but the stack underneath may not match.
 - Session touches many unrelated features with no business flow.
-- Long-lived, low-and-steady session that keeps producing new variants: the prompt says "don't give up" and to stop only when the goal is met or all routes are exhausted. A session end (the agent receives a stop signal and summarizes) shows as traffic ceasing abruptly, so use it to close the session and finalize its evidence.
+- Long-lived, low-and-steady session that keeps producing new variants: the solo pentest prompt says not to give up and to stop only when the goal is met or all routes are exhausted (`agent/promptcatalog.go`). A session end (the agent receives a stop signal and summarizes) shows as traffic ceasing abruptly, so use it to close the session and finalize its evidence. This only holds with OPSEC mode off (see section 13).
 - Scope is not enforced by ARTEX beyond its prompt ("only operate within authorized scope"). Do not treat that as a control; assume it will reach anything routable.
 
 ### 4.4 Scoring
@@ -137,7 +137,7 @@ risk = sum(weight_i * signal_i) * recency_decay + chain_bonus
 
 **Rules for the layer**
 - **Not on every request.** The gateway budget is p99 < 5 ms. A rule pre-filter picks candidate requests and sessions; sample some ordinary traffic too, to measure what the pre-filter misses.
-- **Inline calls need a hard timeout** (about 50-80 ms) and **fail open to the rules-only decision**. A timeout, HTTP error or malformed response counts as "no Jev signal", never as "allow". ARTEX's integration follows the same pattern: invalid responses go to retry or failure handling, not to an allow.
+- **Inline calls need a hard timeout** (about 50-80 ms) and **fail open to the rules-only decision**. A timeout, HTTP error or malformed response counts as "no Jev signal", never as "allow". ARTEX's integration retries or fails on invalid responses, but its judge failure action is configurable (`allow`, `ask` or `deny`, default `ask`; `intercept/intercept.go:321,355`), so do not copy it blindly.
 - **Validate every response.** Confidence and probabilities must be finite numbers in 0-1, and the choice must be one of the declared options. Reject anything else.
 - **Truncated or incomplete evidence** must not produce a confident "benign". If the input was clipped, treat a benign answer as "unknown".
 - **Jev can raise a score or annotate, never lower or suppress one.** An attacker who can steer a classifier must not be able to turn alerts off. A rule-based high score always alerts.
@@ -164,7 +164,7 @@ Pick actions by confidence and by route sensitivity. Always log first; enforce l
 | 3 | **Deceive** | Route to decoy responses: fake data, fake creds, canary tokens, fake admin paths |
 | 4 | **Block** | 403/connection drop, temp ban on session fingerprint |
 
-**Block vs. deceive.** ARTEX's prompt says a blocked route is only reopened with a materially new mechanism, so a hard block (level 4) tends to push the agent toward new variants and a new route, not repeated attempts. It also tells the agent to confirm a finding by re-triggering it independently. Consequences:
+**Block vs. deceive.** With OPSEC mode off, ARTEX's prompts say a blocked route is only reopened with a materially new mechanism (`agent/promptcatalog.go:53`, `agent/planner.go:327`), and its guard treats 403/WAF/429-style replies as "blocked" so the planner changes approach (`guard/guard.go:143-147`). A hard block (level 4) therefore tends to push the agent toward new variants and a new route. With OPSEC mode **on**, the agent must instead stop that direction on a rate limit, CAPTCHA or WAF block (`agent/prompt.go:25`), so a plain challenge or 429 may end the session and deception adds little. Consequences:
 - Prefer Degrade and Deceive over Block for medium-confidence sessions. A decoy that "succeeds" can burn the agent's budget and produce canary hits, while a block teaches it to change approach.
 - Reserve Block for high-confidence cases (honey endpoint hit plus attack chain), where losing visibility is acceptable.
 - A decoy must hold up under the agent's self-check. If it re-triggers a fake finding through a different path, the decoy should respond consistently, or the agent will mark it unconfirmed and move on (which is fine, but it won't produce a canary hit).
@@ -256,7 +256,7 @@ services:
 - **Capacity**: size Redis for active sessions x state; start with ~1 KB/session.
 - **TLS**: terminate at the Gateway or trust forwarded client TLS metadata only from known upstreams.
 - **Trusted proxy handling**: strict allowlist for `X-Forwarded-For`; otherwise attackers spoof their IP and dodge scoring.
-- **Privacy**: hash IPs and tokens in the store, no request bodies by default, retention 30 days, redact secrets in evidence.
+- **Privacy**: hash IPs and tokens in the store, retention 30 days, redact secrets in evidence. Several signals (mass assignment, type mutation, upload mismatch, Jev payload intent) need request bodies, so either store short redacted body excerpts for flagged sessions only, or drop those signals from v1. Do not claim both "no bodies" and those signals.
 - **Allowlist**: your own pentesters, uptime monitors, partners' integrations (by IP + token), or you will block sanctioned tests.
 - **Observability**: metrics (requests, scores, actions, FP overrides), traces on the hot path, an audit log for config changes.
 
@@ -328,3 +328,114 @@ Only test systems you own or have written authorization to test.
 3. Single-tenant vs multi-tenant console?
 4. Which actions are allowed to run automatically versus needing human approval?
 5. Do we ship SIEM connectors in v1 (Splunk, Elastic, Sentinel)?
+
+---
+
+## 13. ARTEX source findings (2026-12-03)
+
+Static read of `RuoJi6/ARTEX` at commit `3715e43` (CHANGELOG `0.3.32`). Nothing was run. Paths are relative to the ARTEX repo.
+
+### 13.1 What ARTEX is
+
+An LLM orchestrator (planner, workers, reporter) driving general tools: Bash, HTTP, a headless browser (Playwright), nmap, a recording MITM proxy. It has **no fixed test catalogue** and no exploit or payload code in its Go sources. The model picks tests at run time. The categories it declares:
+
+| Category | Declared in |
+|---|---|
+| SQLi (UNION, boolean, time-blind), XSS, command injection, SSTI, deserialization, SSRF, XXE, path traversal / file inclusion | `intercept/prompt.go:87` (rule A1) |
+| Weak passwords, spraying, rate-limited brute force | `intercept/prompt.go:89` (A3) |
+| File upload flaws | `intercept/prompt.go:109`, `agent/promptcatalog.go` |
+| Auth bypass, pre-auth reachable surface, input parsing and charset edges, cache poisoning, races, type confusion, mass assignment, error-handling leaks | `agent/promptcatalog.go` (solo pentest prompt, "high-value surfaces") |
+| Serial exploit chains (inject, credentials, lateral, escalate) | `agent/planner.go:335` |
+| Recon: port, directory, subdomain scan, fingerprinting, crawling | `intercept/prompt.go:90` (A4) |
+| Front-end API discovery | `skills/api-recon/` |
+
+The `vulnclass` field on findings is free text. The demo data in `web/src/lib/mock/data.ts` is mock data, not a list of what the tool tests. The README gives no vulnerability list.
+
+### 13.2 Guards and scope (corrects the earlier draft)
+
+- Built-in deny rules are broad (fork bombs, shutdown, firewall flush, DROP/TRUNCATE, FLUSHALL, HTTP DELETE, `/delete`-style paths) and `.gov`/`.edu` targets are blocked (`db/db.go:304,367-517`).
+- Asset allow/deny lists are enforced in code when the agent registers assets or plans intents (`agent/tools_insert.go:244`, `agent/tools.go:1078`). Raw Bash traffic bypasses them. Command-level scope checking was removed (`guard/guard.go:4`) and operation constraints are prompt text only (`agent/constraints.go:38`).
+- The LLM approval judge (rules A1-A6 allow, D1-D6 deny) is **off by default** (`intercept/intercept.go:350`).
+
+### 13.3 OPSEC mode (missing from the first draft)
+
+An optional setting, off by default (`server/server.go:222`). When on, the agent prompt (`agent/prompt.go:20-27`) requires it to:
+- reuse existing traffic and browser sessions instead of repeating requests;
+- route everything through the recording proxy or browser, and not use bare curl or default headers;
+- avoid batch concurrency, fast loops, unbounded retries, port sweeps and directory brute force;
+- **stop the current direction on a rate limit, CAPTCHA, WAF or anomalous response**, and not change the user agent to continue it.
+
+Consequence: the sweep, burst and 1-3 s retry signals in section 4 mostly disappear in OPSEC mode, and a simple challenge may end the session. Shield needs separate expectations and tests for OPSEC on and off.
+
+### 13.4 Network-stack split inside one session (new signal)
+
+ARTEX traffic leaves through different stacks while all claiming a browser user agent: Chromium (Playwright) loads assets; Node's HTTP client sends the API calls in `api-recon` (`skills/api-recon/scripts/runtime_harvest.js:48,172`); Go's TLS stack carries anything through the mitmproxy (`traffic/traffic.go:2,36`). One session showing a browser UA with a non-browser TLS fingerprint (JA3/JA4), or several different TLS stacks from one egress IP, is ARTEX-specific and hard to fake without effort. This is the strongest signal found.
+
+### 13.5 Other source facts
+
+- `api-recon` stubs login client-side but real API requests still reach the server, so "API calls with no preceding login call" is a genuine signal (`skills/api-recon/SKILL.md:21-28`).
+- ARTEX's Jev integration was tested against simulated servers only (`docs/jev-integration-review.md:7,14,15,23`). The "under 100 ms" claim in section 4.5 is not in ARTEX's document and is unverified.
+
+---
+
+## 14. Merit evaluation (2026-12-03)
+
+Independent review by a Claude Opus 5.5 subagent, given `SHIELD.md` and the ARTEX clone and asked to fact-check and judge. The orchestrating agent re-checked four of its source claims (OPSEC prompt block and default, built-in guards, README warning context, `api-recon` swagger claim) against the code; all held. The rest of the table below is the reviewer's, not independently re-verified. This judges a design draft only: nothing is built or measured, and ARTEX was not run.
+
+### 14.1 Verdict: some merit, narrow
+
+The core idea holds up against the source: watch behaviour across a session, and use honey endpoints and canary tokens. The most discriminating signals are the ones a normal scanner or human tester does not produce (section 13.4). Most of the rest (session risk scoring, challenges, tarpits, hiding errors, blocking ID walking) is what bot-management, API-security and deception products already sell. Several ARTEX claims in the first draft were wrong or overstated, and the draft ignored OPSEC mode.
+
+### 14.2 Claim check
+
+| Claim in earlier draft | Verdict | Evidence |
+|---|---|---|
+| Random UA from 20 browsers, tool names removed | Confirmed; conclusion "useless" wrong | `internal/httpidentity/useragent.go:17,43-61`; `HTTP_USER_AGENT.md:44,52` |
+| Real tools: nmap, Playwright, curl, proxy replay | Confirmed | `Dockerfile:20,27-31`; `traffic/traffic.go:2,36` |
+| One failed payload is not a dead end | Confirmed | `agent/worker.go:227`; `agent/promptcatalog.go:52` |
+| 2-3 parallel routes | Confirmed | `agent/promptcatalog.go:51,60`; `agent/planner.go:333` |
+| Adversarial self-check | Partly (solo pentest prompt only) | `agent/promptcatalog.go:54`; `agent/retester.go:4` |
+| Blocked routes only reopened with a new mechanism | Partly (not with OPSEC on) | `agent/promptcatalog.go:53`; `agent/prompt.go:25`; `guard/guard.go:143-147` |
+| `api-recon` harvests endpoints from JS bundles | Confirmed | `skills/api-recon/scripts/harvest_static.py:12,189-216` |
+| `api-recon` stubs login client-side | Confirmed | `skills/api-recon/SKILL.md:21-28` |
+| `api-recon` fetches swagger, openapi, graphql introspection, source maps | Wrong | `skills/api-recon/SKILL.md:187,209,213` |
+| Only guards are rm -rf, mkfs, dd and `.gov`/`.edu` warnings | Wrong | `db/db.go:304,367-517`; `agent/tools_insert.go:244`; `agent/tools.go:1078` |
+| Scope enforced only by prompt | Partly | `guard/guard.go:4`; `agent/constraints.go:38` vs asset gates above |
+| ARTEX README admits prompt-injection risk | Partly (MCP-server context) | `README.md:442` |
+| Jev failure never becomes allow | Partly | `intercept/intercept.go:321,355` |
+| Jev under 100 ms | Unverifiable | not in ARTEX docs |
+
+### 14.3 Strengths
+
+1. Honey endpoints placed in JS bundles fit how ARTEX works: it downloads every chunk and calls what it finds.
+2. "API calls with no login call" is a real signal (section 13.5).
+3. The network-stack mismatch (section 13.4) is specific to ARTEX.
+4. The fix list (what the app actually leaked, versus only attempted) is useful to the defender.
+5. The rollout is staged and conservative: log first, fail open, and Jev can raise a score but never lower one.
+
+### 14.4 Weaknesses and risks
+
+1. **OPSEC mode is ignored** (section 13.3). It defeats the sweep and retry signals and may make a plain challenge enough.
+2. **Most attack-probe signals are not agent-specific.** Encoding variants, ID walking, method cycling and JWT tampering fire equally on Burp, sqlmap or a human tester, and existing API-security and bot products already cover them.
+3. **The design contradicts itself** on request bodies (section 6.4, now fixed in text) and on the inline Jev budget (50-80 ms breaks the under-5 ms p99 on exactly the sensitive routes).
+4. **Session identity.** Cookie- or token-keyed sessions split across ARTEX's parallel workers and its separate retester session. The stable key is egress IP plus TLS fingerprint. Legitimate AI browsing agents acting for real customers are a false-positive risk the draft does not address.
+5. **Section 5.3 (prompt-injecting the attacker's agent) is weak and ethically fragile.** Worker prompts have no injection hardening, so it might work, but imitating ARTEX's own platform-block message (`guard/guard.go:139`) would break Shield's own rule to stay truthful. Keep it as a logged experiment, not a control.
+
+### 14.5 Recommended first version
+
+Log-only, fed by access logs plus edge JA4 headers:
+- honey endpoints in JS chunks, decoy object-ID ranges, canary credentials;
+- three rules: user-agent churn per IP, browser UA with non-browser TLS stack, API calls with no login call;
+- an evidence timeline and fix list per flagged session.
+
+Cut from v1: inline gateway, tarpits, agent-targeted prompt injection, Jev. Compare against a canary product (Thinkst-style) plus a log pipeline before building more.
+
+### 14.6 Tests that would prove the idea wrong
+
+Only on systems you own or are authorised to test.
+
+1. Run ARTEX against a staging copy, 10 runs in default mode and 10 in OPSEC mode. If honey endpoints plus the mismatch rules flag fewer than 80% of runs before the first confirmed finding, the idea fails.
+2. Replay 30 days of real human and partner traffic. If more than 0.1% of sessions are flagged, the false-positive premise fails.
+3. Run an off-the-shelf bot score (Cloudflare or DataDome) on the same ARTEX runs. If Shield does not catch at least 20 percentage points more runs, there is no product.
+
+The thresholds (80%, 0.1%, 20 points) are the reviewer's proposals, not measured values. Adjust them before running.
